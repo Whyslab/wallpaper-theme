@@ -59,6 +59,14 @@ def test_hyprland_borders_use_primary_and_outline_variant():
     assert "col.inactive_border = rgba(434651ff)" in text
 
 
+def test_hyprland_lua_sets_the_same_borders():
+    text = wt.render_hyprland_lua(PALETTE)
+    assert text.startswith("-- wallpaper-theme")
+    assert 'active_border = "rgba(adc6ffff)"' in text
+    assert 'inactive_border = "rgba(434651ff)"' in text
+    assert wt.render_hyprland_lua(None).strip().count("\n") == 0  # off: a comment only
+
+
 def test_kitty_leaves_the_sixteen_terminal_colours_alone():
     text = wt.render_kitty(PALETTE)
     assert "color0" not in text and "color1 " not in text
@@ -170,6 +178,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(wt, "OUT_DIR", at(".local", "state", "wallpaper-theme"))
     monkeypatch.setattr(wt, "WALLPAPER_STATE", at(".local", "state", "hypr-wallpaper"))
     monkeypatch.setattr(wt, "HYPRLAND_CONF", at(".config", "hypr", "hyprland.conf"))
+    monkeypatch.setattr(wt, "HYPRLAND_LUA", at(".config", "hypr", "hyprland.lua"))
     monkeypatch.setattr(wt, "HYPRLOCK_CONF", at(".config", "hypr", "hyprlock.conf"))
     monkeypatch.setattr(wt, "HYPRLOCK_COLORS", at(".config", "hypr", "colors.conf"))
     monkeypatch.setattr(wt, "KITTY_CONF", at(".config", "kitty", "kitty.conf"))
@@ -515,3 +524,26 @@ def test_lock_refresh_without_cached_palette_asks_for_a_warm(home, monkeypatch):
     calls.clear()
     wt.refresh("lock", mode="vivid", wait=1.0)
     assert ("warm",) in calls
+
+
+@pytest.mark.parametrize("lua", [False, True])
+def test_borders_change_live_in_either_config_format(home, lua):
+    """Hyprland 0.57+ reads hyprland.lua and has no `keyword`: borders go through eval,
+    and the Lua file is written next to the .conf either way."""
+    root, _, calls = home
+    if lua:
+        (root / ".config/hypr/hyprland.lua").write_text("-- lua\n")
+    wt.integrate()
+    wt.set_mode("vivid")
+    out = root / ".local/state/wallpaper-theme"
+    assert "adc6ff" in (out / "hyprland.lua").read_text()
+    assert "adc6ff" in (out / "hyprland.conf").read_text()
+    hypr = [c for c in calls if c and c[0] == "hyprctl"]
+    if lua:
+        assert hypr == [("hyprctl", "eval", wt._hyprland_lua_call(PALETTE))]
+    else:
+        assert [c[1] for c in hypr] == ["keyword", "keyword"]
+    calls.clear()
+    wt.set_mode("off")
+    assert [c for c in calls if c and c[0] == "hyprctl"] == [("hyprctl", "reload")]
+    assert (out / "hyprland.lua").read_text().strip().startswith("-- wallpaper-theme")

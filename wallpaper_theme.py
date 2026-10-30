@@ -54,6 +54,8 @@ WALLPAPER_STATE = HOME / ".local" / "state" / "hypr-wallpaper"
 WALLPAPER_DIR = HOME / ".config" / "hypr" / "wallpapers"
 
 HYPRLAND_CONF = HOME / ".config" / "hypr" / "hyprland.conf"
+# Есть он — Hyprland читает Lua-конфиг (с 0.57 только так), а не hyprland.conf
+HYPRLAND_LUA = HOME / ".config" / "hypr" / "hyprland.lua"
 HYPRLOCK_CONF = HOME / ".config" / "hypr" / "hyprlock.conf"
 HYPRLOCK_COLORS = HOME / ".config" / "hypr" / "colors.conf"
 KITTY_CONF = HOME / ".config" / "kitty" / "kitty.conf"
@@ -264,6 +266,21 @@ def render_hyprland(p):
         f"    col.inactive_border = rgba({inactive}ff)\n"
         "}\n"
     )
+
+
+def render_hyprland_lua(p):
+    """То же для Lua-конфига; hyprland.lua подключает его через pcall(dofile, …)."""
+    head = "-- wallpaper-theme: генерируется, не править\n"
+    if p is None:
+        return head
+    return head + _hyprland_lua_call(p) + "\n"
+
+
+def _hyprland_lua_call(p):
+    active = p["primary"].lstrip("#")
+    inactive = p["outline_variant"].lstrip("#")
+    return ("hl.config({ general = { col = { "
+            f'active_border = "rgba({active}ff)", inactive_border = "rgba({inactive}ff)" }} }} }})')
 
 
 def render_kitty(p):
@@ -531,6 +548,7 @@ def ensure_files():
     """Подключаемые файлы должны существовать всегда, в любом режиме."""
     empty = {
         "hyprland.conf": render_hyprland(None),
+        "hyprland.lua": render_hyprland_lua(None),
         "hyprlock.conf": render_hyprlock(None, ""),
         "kitty.conf": render_kitty(None),
         "rofi.rasi": render_rofi(None),
@@ -642,7 +660,10 @@ def _refresh_locked(target, mode):
         try:
             if mode != "off":
                 palette = palette_from_image(image, mode)
+            # Оба формата: переезд на Lua — один mv, и подключённый файл должен
+            # уже лежать на месте, что бы ни читал Hyprland
             _write(OUT_DIR / "hyprland.conf", render_hyprland(palette))
+            _write(OUT_DIR / "hyprland.lua", render_hyprland_lua(palette))
             _write(OUT_DIR / "kitty.conf", render_kitty(palette))
             _write(OUT_DIR / "rofi.rasi", render_rofi(palette))
             for css in GTK_CSS:
@@ -697,6 +718,8 @@ def _apply_live(palette):
     if palette is None:
         # Рамки вернёт только перечитывание конфига: keyword не умеет «снять».
         _run("hyprctl", "reload")
+    elif HYPRLAND_LUA.is_file():
+        _run("hyprctl", "eval", _hyprland_lua_call(palette))  # keyword под Lua нет
     else:
         _run("hyprctl", "keyword", "general:col.active_border",
              f"rgba({palette['primary'].lstrip('#')}ff)")
