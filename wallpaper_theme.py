@@ -85,6 +85,16 @@ class ThemeError(RuntimeError):
     """Что-то, о чём нужно сказать пользователю, а не упасть молча."""
 
 
+# Цвета попадают в Lua-конфиг Hyprland (код внутри композитора), в hyprctl eval,
+# CSS и конфиги — только «#rrggbb», ничего другого.
+_HEX = re.compile(r"#[0-9a-f]{6}")
+
+
+def _valid_palette(palette):
+    return isinstance(palette, dict) and all(
+        isinstance(palette.get(role), str) and _HEX.fullmatch(palette[role]) for role in ROLES)
+
+
 # ─────────────────────────── палитра ───────────────────────────
 
 def parse_matugen(output):
@@ -98,7 +108,9 @@ def parse_matugen(output):
             value = value.get("dark") or value.get("default")
         if isinstance(value, dict):
             value = value["color"]
-        palette[role] = value.lower()
+        palette[role] = str(value).lower()
+    if not _valid_palette(palette):
+        raise ThemeError("matugen вернул цвет не в виде #rrggbb")
     return palette
 
 
@@ -175,7 +187,9 @@ def palette_from_image(image, mode):
         raise ThemeError(f"нет картинки обоев: {image}")
     cache = _cache_path(image, mode)
     with contextlib.suppress(OSError, ValueError):
-        return json.loads(cache.read_text(encoding="utf-8"))
+        cached = json.loads(cache.read_text(encoding="utf-8"))
+        if _valid_palette(cached):  # испорченный кэш — посчитать заново
+            return cached
     vibrant = _matugen(image, "vibrant")
     # Насыщенность меряем, только когда matugen вернул свой голубой: это лишняя
     # секунда на каждую картинку, а у цветных обоев ответ и так ясен.
@@ -713,12 +727,23 @@ def _update_panel(mode, image, palette):
     return []
 
 
+def _session_reads_lua():
+    """Запущенный Hyprland читает Lua (0.57+: .conf больше нет). По версии сеанса,
+    не по файлу: hyprland.lua может уже лежать, а сеанс до перезахода ещё 0.56."""
+    try:
+        version = str(json.loads(_run("hyprctl", "-j", "version").stdout).get("version", ""))
+    except (OSError, ValueError, AttributeError):
+        return HYPRLAND_LUA.is_file()
+    m = re.match(r"(\d+)\.(\d+)", version)
+    return bool(m) and (int(m[1]), int(m[2])) >= (0, 57)
+
+
 def _apply_live(palette):
     """То, что можно показать сразу. rofi, GTK и блокировка подхватят при открытии."""
     if palette is None:
         # Рамки вернёт только перечитывание конфига: keyword не умеет «снять».
         _run("hyprctl", "reload")
-    elif HYPRLAND_LUA.is_file():
+    elif _session_reads_lua():
         _run("hyprctl", "eval", _hyprland_lua_call(palette))  # keyword под Lua нет
     else:
         _run("hyprctl", "keyword", "general:col.active_border",

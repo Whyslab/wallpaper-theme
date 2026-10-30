@@ -538,7 +538,7 @@ def test_borders_change_live_in_either_config_format(home, lua):
     out = root / ".local/state/wallpaper-theme"
     assert "adc6ff" in (out / "hyprland.lua").read_text()
     assert "adc6ff" in (out / "hyprland.conf").read_text()
-    hypr = [c for c in calls if c and c[0] == "hyprctl"]
+    hypr = [c for c in calls if c and c[0] == "hyprctl" and c[1:] != ("-j", "version")]
     if lua:
         assert hypr == [("hyprctl", "eval", wt._hyprland_lua_call(PALETTE))]
     else:
@@ -547,3 +547,30 @@ def test_borders_change_live_in_either_config_format(home, lua):
     wt.set_mode("off")
     assert [c for c in calls if c and c[0] == "hyprctl"] == [("hyprctl", "reload")]
     assert (out / "hyprland.lua").read_text().strip().startswith("-- wallpaper-theme")
+
+
+@pytest.mark.parametrize(("reply", "lua_file", "want"), [
+    ('{"version": "0.57.0"}', False, True),
+    ('{"version": "0.56.2"}', True, False),   # hyprland.lua already there, session not yet
+    ("", True, True),                         # no answer: the file decides
+])
+def test_live_borders_follow_the_session_not_the_file(home, monkeypatch, reply, lua_file, want):
+    root, _, _ = home
+    if lua_file:
+        (root / ".config/hypr/hyprland.lua").write_text("-- lua\n")
+    monkeypatch.setattr(wt, "_run", lambda *cmd: type("R", (), {"stdout": reply})())
+    assert wt._session_reads_lua() is want
+
+
+@pytest.mark.parametrize("bad", ['#adc6ff") os.execute("id") --', "red", "#ADC6FF0", 7])
+def test_colours_must_be_rrggbb(bad):
+    data = json.loads(MATUGEN_JSON)
+    data["colors"]["primary"] = {"dark": bad} if isinstance(data["colors"]["primary"], dict) else bad
+    with pytest.raises(wt.ThemeError):
+        wt.parse_matugen(json.dumps(data))
+
+
+def test_a_spoiled_cache_is_not_trusted(home):
+    assert not wt._valid_palette({**PALETTE, "primary": '#000000"); os.execute("id'})
+    assert wt._valid_palette(PALETTE)
+
