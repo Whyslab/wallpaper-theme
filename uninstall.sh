@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # uninstall.sh — убрать «интерфейс под обои».
 #
-# 1. Выключает режим (панель, рамки, kitty возвращаются к Monochrome Vivid).
+# 1. Возвращает Monochrome Vivid всему (и отдельным темам программ).
 # 2. Убирает строки подключения из конфигов и блоки из gtk.css.
 # 3. Удаляет программу и команду.
 #
@@ -14,9 +14,9 @@
 set -uo pipefail
 BIN="$HOME/.local/bin/wallpaper-theme"
 if [[ -x "$BIN" ]]; then
-    "$BIN" mode off || true
+    "$BIN" reset || true   # тема всей системы и отдельные темы программ — Monochrome
     "$BIN" unintegrate || true
 fi
-rm -f "$BIN"
+rm -f "$BIN" "$HOME/.local/state/hypr-wallpaper/pool.list"   # обои темы: снова вся библиотека
 rm -rf "$HOME/.local/share/wallpaper-theme"
 echo "Удалено. Настройки режима: ~/.config/wallpaper-theme, сгенерированные файлы и палитры: ~/.local/state/wallpaper-theme — можно удалить вручную."

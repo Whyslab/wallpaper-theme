@@ -1,40 +1,176 @@
 #!/usr/bin/env python3
-"""wallpaper-theme — интерфейс под цвет обоев.
+"""wallpaper-theme — темы оформления и интерфейс под цвет обоев.
 
-  wallpaper-theme status                   режим и подключены ли файлы
-  wallpaper-theme mode <off|vivid|tinted>  включить / выключить
-  wallpaper-theme refresh [desktop|lock]   пересчитать после смены обоев
-  wallpaper-theme warm                     заранее посчитать палитры всех обоев
-  wallpaper-theme integrate                подключить к конфигам (делает install.sh)
-  wallpaper-theme unintegrate              отключить от конфигов
+  wallpaper-theme status                       тема, режим и подключены ли файлы
+  wallpaper-theme theme <id>                   тема всей системы (обои — тоже, если включено)
+  wallpaper-theme target <программа> <id|system>
+                                               отдельная тема программы: panel, rofi,
+                                               settings, kitty, borders, gtk, lock
+  wallpaper-theme random                       случайная тема
+  wallpaper-theme wallpapers <on|off>          менять ли обои вместе с темой
+  wallpaper-theme themes --json                список тем с цветами
+  wallpaper-theme state --json                 что сейчас стоит
+  wallpaper-theme custom-save <имя> <акцент> <фон> <текст> [id]
+                                               своя тема (цвета #rrggbb); печатает id
+  wallpaper-theme custom-delete <id>           удалить свою тему
+  wallpaper-theme walls <id> [--json]          обои темы
+  wallpaper-theme walls-set <id> <файл> <on|off>
+                                               отметить картинку библиотеки для темы
+  wallpaper-theme suggest-walls [--write]      разложить библиотеку по темам по цвету
+                                               (--write — только если раскладки ещё нет)
+  wallpaper-theme reset                        Monochrome всему, отдельные темы сняты
+  wallpaper-theme mode <off|vivid|tinted>      старые режимы: Monochrome / под обои
+  wallpaper-theme refresh [desktop|lock]       пересчитать после смены обоев
+  wallpaper-theme warm                         заранее посчитать палитры всех обоев
+  wallpaper-theme integrate                    подключить к конфигам (делает install.sh)
+  wallpaper-theme unintegrate                  отключить от конфигов
+
+--quiet у theme, target, random, mode: без уведомления об успехе (ошибки — всё равно).
+--keep-wallpapers у theme и wallpapers: не менять картинки (так откатывают Настройки).
 """
+import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import themes as th  # noqa: E402
 import wallpaper_theme as wt  # noqa: E402
 
 
+def _themes_json():
+    state = th.read_state()
+    image = wt.current_image("desktop")
+    out = []
+    for theme_id, info in th.all_themes().items():
+        palette = info["palette"]
+        if info["kind"] == "monochrome":
+            palette = th.MONOCHROME_PREVIEW
+        elif info["kind"] == "wallpaper":
+            palette = None
+            # Только готовая палитра из кэша: список не должен ждать matugen.
+            mode = th.WALLPAPER_MODE[theme_id]
+            if image and image.is_file() and wt.is_cached(image, mode):
+                try:
+                    palette = wt.palette_from_image(image, mode)
+                except wt.ThemeError:
+                    palette = None
+        accents = th.PRESETS.get(theme_id, {}).get("accents") or (
+            [palette["primary"]] if palette else [])
+        out.append({
+            "id": theme_id, "name": info["name"], "kind": info["kind"],
+            "palette": {k: v for k, v in (palette or {}).items() if not k.startswith("_")}
+            or None,
+            "accents": accents,
+            "wallpapers": len(th.theme_images(theme_id)),
+            "active": state["system"] == theme_id,
+        })
+    return out
+
+
+def _state_json():
+    state = th.read_state()
+    return {
+        "system": state["system"], "system_name": th.theme_name(state["system"]),
+        "targets": state["targets"], "wallpapers": state["wallpapers"],
+        "target_names": dict(th.TARGET_NAMES),
+        "resolved": {t: th.resolve(state, t) for t in th.TARGETS},
+        "mode": th.mode_of(state),
+    }
+
+
+def _problems(problems):
+    for p in problems:
+        print(f"внимание: {p}", file=sys.stderr)
+    return 1 if problems else 0
+
+
 def main(argv):
+    quiet = "--quiet" in argv
+    as_json = "--json" in argv
+    keep = "--keep-wallpapers" in argv
+    argv = [a for a in argv if a not in ("--quiet", "--json", "--keep-wallpapers")]
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
     cmd, args = argv[0], argv[1:]
     try:
         if cmd == "status":
-            print(f"режим: {wt.read_mode()}")
+            state = th.read_state()
+            print(f"режим: {th.mode_of(state)}")
+            print(f"тема: {th.theme_name(state['system'])}")
+            for target, theme_id in state["targets"].items():
+                print(f"  {th.TARGET_NAMES[target]}: {th.theme_name(theme_id)}")
             for path in (wt.HYPRLAND_CONF, wt.HYPRLOCK_CONF, wt.KITTY_CONF, *wt.ROFI_THEMES):
                 hooked = path.is_file() and wt.MARK in path.read_text(encoding="utf-8")
                 print(f"  {'подключено' if hooked else 'НЕТ':10} {path}")
+            if wt.HYPRLAND_LUA.is_file():
+                text = wt.HYPRLAND_LUA.read_text(encoding="utf-8")
+                hooked = "wallpaper-theme/hyprland.lua" in text
+                print(f"  {'подключено' if hooked else 'НЕТ':10} {wt.HYPRLAND_LUA}")
             for css in wt.GTK_CSS:
                 hooked = css.is_file() and wt.GTK_START in css.read_text(encoding="utf-8")
                 print(f"  {'подключено' if hooked else 'НЕТ':10} {css}")
             return 0
+        if cmd == "theme" and len(args) == 1:
+            return _problems(wt.set_theme(args[0], quiet=quiet, keep_wallpapers=keep))
+        if cmd == "target" and len(args) == 2:
+            return _problems(wt.set_target(args[0], args[1], quiet=quiet))
+        if cmd == "reset" and not args:
+            # Для удаления: Monochrome всему, отдельные темы сняты, обои — вся библиотека.
+            problems = wt._apply_state(lambda s: s.update(system=th.MONOCHROME, targets={}),
+                                       change_wallpapers=False)
+            th.pool_file().unlink(missing_ok=True)
+            return _problems(problems)
+        if cmd == "random" and not args:
+            return _problems(wt.random_theme(quiet=quiet))
+        if cmd == "wallpapers" and len(args) == 1 and args[0] in ("on", "off"):
+            return _problems(wt.set_wallpapers(args[0] == "on", keep_wallpapers=keep))
+        if cmd == "themes":
+            if as_json:
+                print(json.dumps(_themes_json(), ensure_ascii=False))
+            else:
+                for t in _themes_json():
+                    print(f"{'*' if t['active'] else ' '} {t['id']:20} {t['name']}")
+            return 0
+        if cmd == "state":
+            data = _state_json()
+            print(json.dumps(data, ensure_ascii=False) if as_json else
+                  f"тема: {data['system_name']}")
+            return 0
+        if cmd == "custom-save" and len(args) in (4, 5):
+            print(th.save_custom(*args))
+            return 0
+        if cmd == "custom-delete" and len(args) == 1:
+            state = th.read_state()
+            th.delete_custom(args[0])
+            # Удалённая тема у кого-то стояла — вернуть «как было без неё».
+            if args[0] == state["system"] or args[0] in state["targets"].values():
+                wt._apply_state(lambda s: None, change_wallpapers=False)
+            return 0
+        if cmd == "walls" and len(args) == 1:
+            images = th.theme_images(args[0])
+            print(json.dumps(images, ensure_ascii=False) if as_json else "\n".join(images))
+            return 0
+        if cmd == "walls-set" and len(args) == 3 and args[2] in ("on", "off"):
+            th.set_assigned(args[0], args[1], args[2] == "on")
+            state = th.read_state()
+            if state["system"] == args[0]:
+                th.write_pool(state)
+            return 0
+        if cmd == "suggest-walls" and args in ([], ["--write"]):
+            suggestion = th.suggest_assignments()
+            if args == ["--write"]:
+                if th.read_assignments() or th._assign_file().exists():
+                    print("раскладка уже есть — не трогаю", file=sys.stderr)
+                    return 0
+                th.write_assignments(suggestion)
+            for theme_id, images in suggestion.items():
+                print(f"{theme_id}:")
+                for image in images:
+                    print(f"  {image}")
+            return 0
         if cmd == "mode" and len(args) == 1:
-            problems = wt.set_mode(args[0])
-            for p in problems:
-                print(f"внимание: {p}", file=sys.stderr)
-            return 1 if problems else 0
+            return _problems(wt.set_mode(args[0], quiet=quiet))
         if cmd == "refresh":
             target = args[0] if args else "all"
             if target not in ("desktop", "lock", "all"):

@@ -574,3 +574,273 @@ def test_a_spoiled_cache_is_not_trusted(home):
     assert not wt._valid_palette({**PALETTE, "primary": '#000000"); os.execute("id'})
     assert wt._valid_palette(PALETTE)
 
+
+
+# ─────────────────────────── темы оформления ───────────────────────────
+
+import themes as th  # noqa: E402
+
+PANEL_TEMPLATE = {
+    "theme.bar.background": "#000000", "theme.bar.buttons.background": "#1a1a1a",
+    "theme.bar.buttons.icon": "#ffffff", "theme.bar.buttons.clock.icon": "#090909",
+    "theme.bar.menus.text": "#cccccc", "theme.bar.menus.menu.dashboard.shortcuts.recording":
+    "#5cff5c", "theme.bar.buttons.style": "default",
+}
+
+
+@pytest.fixture
+def themed(home, monkeypatch, tmp_path):
+    root, files, calls = home
+    panel_dir = tmp_path / "hyprpanel-themes"
+    panel_dir.mkdir()
+    (panel_dir / "monochrome_vivid.json").write_text(json.dumps(PANEL_TEMPLATE))
+    (panel_dir / "nord_vivid.json").write_text(json.dumps(
+        {"theme.bar.background": "#2e3440", "theme.bar.buttons.icon": "#88c0d0"}))
+    monkeypatch.setattr(th, "HYPRPANEL_THEMES", panel_dir)
+    shuffles = []
+    script = tmp_path / "wallpaper.sh"
+    script.write_text(f"#!/bin/sh\necho \"$@\" >> {tmp_path}/shuffled\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(wt, "WALLPAPER_SH", script)
+    wt.integrate()
+    return root, files, calls, tmp_path / "shuffled", shuffles
+
+
+def _out(root, name):
+    return (root / ".local/state/wallpaper-theme" / name).read_text(encoding="utf-8")
+
+
+def test_every_preset_palette_is_complete_and_readable():
+    for theme_id, info in th.PRESETS.items():
+        palette = info["palette"]
+        assert wt._valid_palette(palette), theme_id
+        # Текст на фоне и текст на акценте должны читаться (WCAG AA для текста — 4.5).
+        assert th.contrast(palette["on_surface"], palette["surface_container_lowest"]) >= 7, theme_id
+        assert th.contrast(palette["primary"], palette["on_primary"]) >= 4.5, theme_id
+
+
+def test_derived_palette_is_valid_and_picks_a_readable_text_on_accent():
+    p = th.derive_palette("#ffcc00", "#101010", "#eeeeee")
+    assert wt._valid_palette(p)
+    assert p["on_primary"] == "#101010"  # на жёлтом читается тёмное
+    assert th.derive_palette("#2040a0", "#101010", "#eeeeee")["on_primary"] == "#eeeeee"
+    with pytest.raises(th.ThemeError):
+        th.derive_palette("red", "#000", "#fff")
+
+
+def test_old_mode_file_becomes_the_system_theme(home):
+    root, _, _ = home
+    (root / ".config/wallpaper-theme").mkdir(parents=True, exist_ok=True)
+    (root / ".config/wallpaper-theme/mode").write_text("tinted\n")
+    assert th.read_state()["system"] == th.WALLPAPER_TINTED
+    assert wt.read_mode() == "tinted"
+
+
+def test_a_preset_recolours_everything_and_monochrome_restores_every_byte(themed):
+    root, files, calls, _, _ = themed
+    integrated = _snapshot(root, files)
+    wt.set_theme("nord")
+    nord = th.PRESETS["nord"]["palette"]
+    assert nord["primary"] in _out(root, "rofi.rasi")
+    assert nord["primary"] in _out(root, "kitty.conf")
+    assert nord["primary"] in _out(root, "settings-hub.css")
+    assert nord["primary"].lstrip("#") in _out(root, "hyprland.conf")
+    assert nord["surface_container_lowest"] in (root / ".config/gtk-4.0/gtk.css").read_text()
+    panel = json.loads((root / ".config/hyprpanel/config.json").read_text())
+    assert panel["theme.bar.background"] == "#2e3440"  # готовая тема панели
+    assert panel["theme.matugen"] is False
+    assert wt.read_mode() == "theme"
+    wt.set_theme(th.MONOCHROME)
+    after = _snapshot(root, files)
+    for rel in files:
+        assert after[rel] == integrated[rel], rel
+    assert (root / ".config/hyprpanel/config.json").stat().st_mode & 0o777 == 0o600
+    assert not (root / ".local/state/wallpaper-theme/hyprpanel-original.json").exists()
+    assert _out(root, "settings-hub.css").count("\n") == 1
+
+
+def test_preset_then_wallpaper_then_off_still_restores_the_panel(themed):
+    root, files, _, _, _ = themed
+    integrated = _snapshot(root, files)
+    wt.set_theme("nord")
+    wt.set_theme(th.WALLPAPER_VIVID)
+    panel = json.loads((root / ".config/hyprpanel/config.json").read_text())
+    assert panel["theme.matugen"] is True
+    assert panel["theme.bar.background"] == "#000"  # цвета темы сняты, matugen сам
+    wt.set_mode("off")
+    assert _snapshot(root, files)[".config/hyprpanel/config.json"] == \
+        integrated[".config/hyprpanel/config.json"]
+
+
+def test_a_custom_theme_builds_panel_colours_from_the_palette(themed):
+    root, _, _, _, _ = themed
+    theme_id = th.save_custom("Синяя", "#7aa2f7", "#1a1b26", "#c0caf5")
+    wt.set_theme(theme_id)
+    p = th.fixed_palette(theme_id)
+    panel = json.loads((root / ".config/hyprpanel/config.json").read_text())
+    assert panel["theme.bar.background"] == p["surface_container_lowest"]
+    assert panel["theme.bar.buttons.icon"] == p["primary"]
+    assert panel["theme.bar.buttons.clock.icon"] == p["on_primary"]
+    assert panel["theme.bar.menus.menu.dashboard.shortcuts.recording"] == "#5cff5c"
+    assert "theme.bar.buttons.style" not in panel  # не цвет — выбор пользователя
+
+
+def test_one_program_can_have_its_own_theme(themed):
+    root, _, _, _, _ = themed
+    wt.set_theme("nord")
+    wt.set_target("rofi", "dracula")
+    assert th.PRESETS["dracula"]["palette"]["primary"] in _out(root, "rofi.rasi")
+    assert th.PRESETS["nord"]["palette"]["primary"] in _out(root, "kitty.conf")
+    wt.set_theme("gruvbox")  # тема системы меняется, отдельная остаётся
+    assert th.PRESETS["dracula"]["palette"]["primary"] in _out(root, "rofi.rasi")
+    wt.set_target("rofi", "system")
+    assert th.PRESETS["gruvbox"]["palette"]["primary"] in _out(root, "rofi.rasi")
+    wt.set_target("kitty", th.MONOCHROME)  # Monochrome у одной программы = её файл пуст
+    assert _out(root, "kitty.conf").count("\n") == 1
+
+
+def test_a_wallpaper_change_with_a_fixed_theme_touches_nothing(themed):
+    _, _, calls, _, _ = themed
+    wt.set_theme("nord")
+    calls.clear()
+    assert wt.refresh("desktop") == []
+    assert [c for c in calls if c and c[0] == "hyprctl"] == []
+
+
+def test_nothing_on_screen_is_reloaded_when_off_stays_off(themed):
+    _, _, calls, _, _ = themed
+    calls.clear()
+    wt.refresh("all")
+    assert ("hyprctl", "reload") not in calls
+
+
+def test_theme_wallpapers_go_to_the_pool_and_are_put_up(themed):
+    root, _, _, shuffled, _ = themed
+    folder = th.theme_wall_dir("nord")
+    folder.mkdir(parents=True)
+    (folder / "nord-01.jpg").write_bytes(b"x")
+    lib = root / ".config/hypr/wallpapers/blue.png"
+    lib.write_bytes(b"x")
+    th.set_assigned("nord", lib, True)
+    wt.set_theme("nord")
+    pool = (root / ".local/state/hypr-wallpaper/pool.list").read_text().split()
+    assert pool == [str(folder / "nord-01.jpg"), str(lib)]
+    assert shuffled.read_text().split() == ["shuffle", "desktop", "lock", "sddm"]
+    wt.set_wallpapers(False)
+    assert not (root / ".local/state/hypr-wallpaper/pool.list").exists()
+    shuffled.unlink()
+    wt.set_theme("dracula")  # без обоев у темы: обои не трогаем
+    assert not shuffled.exists()
+
+
+def test_a_theme_without_wallpapers_removes_the_pool(themed):
+    root, _, _, shuffled, _ = themed
+    (root / ".local/state/hypr-wallpaper/pool.list").write_text("/old.jpg\n")
+    wt.set_theme("dracula")
+    assert not (root / ".local/state/hypr-wallpaper/pool.list").exists()
+    assert not shuffled.exists()
+
+
+def test_custom_theme_save_use_and_delete(themed):
+    root, _, _, _, _ = themed
+    theme_id = th.save_custom("Моя тема", "#ff8800", "#101418", "#e8e8e8")
+    assert theme_id == "custom-moya-tema"
+    assert th.save_custom("Моя тема", "#ff8800", "#101418", "#e8e8e8") == "custom-moya-tema-2"
+    wt.set_theme(theme_id)
+    assert "#ff8800" in _out(root, "rofi.rasi")
+    th.delete_custom(theme_id)
+    assert th.read_state()["system"] == th.MONOCHROME  # удалённая тема не ломает оформление
+    with pytest.raises(th.ThemeError):
+        th.delete_custom("nord")
+
+
+def test_low_contrast_is_refused_on_save_but_an_old_theme_stays_listed(themed):
+    with pytest.raises(th.ThemeError):
+        th.save_custom("Серая", "#ff8800", "#404040", "#505050")
+    # Тема, сохранённая до проверки (или правленая руками), не пропадает молча.
+    path = th._custom_dir() / "custom-old.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"name": "Old", "accent": "#ff8800",
+                                "background": "#404040", "text": "#505050"}))
+    assert "custom-old" in th.custom_themes()
+
+
+def test_broken_state_file_falls_back_to_monochrome(home):
+    root, _, _ = home
+    path = root / ".config/wallpaper-theme/theme.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"system": "no-such", "targets": {"rofi": "nope", "bad": "nord"}}')
+    state = th.read_state()
+    assert state == {"system": th.MONOCHROME, "targets": {}, "wallpapers": True}
+    path.write_text("{not json")
+    assert th.read_state()["system"] == th.MONOCHROME
+
+
+def test_unknown_theme_and_target_are_refused(themed):
+    with pytest.raises(wt.ThemeError):
+        wt.set_theme("purple")
+    with pytest.raises(wt.ThemeError):
+        wt.set_target("firefox", "nord")
+
+
+def test_random_theme_never_picks_the_current_one(themed):
+    wt.set_theme("nord")
+    picked = []
+
+    class Rng:
+        def choice(self, items):
+            picked.extend(items)
+            return items[0]
+    wt.random_theme(rng=Rng())
+    assert "nord" not in picked and picked
+
+
+def test_matching_ignores_the_dark_background_and_follows_the_colour():
+    nordish = [(0.7, "#101010"), (0.3, "#88c0d0")]
+    assert min(th.PRESETS, key=lambda t: th.match_score(nordish, t)) == "nord"
+    greenish = [(0.6, "#0a0a0a"), (0.4, "#a7c080")]
+    assert min(th.PRESETS, key=lambda t: th.match_score(greenish, t)) == "everforest"
+    assert th.match_score([(1.0, "#111111")], "nord") == float("inf")
+
+
+def test_odd_values_in_the_state_file_do_not_break_anything(themed):
+    root, _, _, _, _ = themed
+    path = root / ".config/wallpaper-theme/theme.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"system": ["nord"], "targets": {"rofi": {}, "kitty": 5}}')
+    assert th.read_state() == {"system": th.MONOCHROME, "targets": {}, "wallpapers": True}
+    assert wt.refresh("all") == []
+
+
+def test_a_corrupt_panel_originals_file_is_set_aside(themed):
+    root, files, _, _, _ = themed
+    wt.set_theme("nord")
+    (root / ".local/state/wallpaper-theme/hyprpanel-original.json").write_text("[1, 2]")
+    problems = wt.set_theme(th.MONOCHROME, quiet=True)
+    assert any("испорчен" in p for p in problems)
+    assert (root / ".local/state/wallpaper-theme/hyprpanel-original.json.bad").exists()
+    assert wt.refresh("all") == []  # дальше не падает на каждой смене обоев
+
+
+def test_undo_keeps_the_pictures(themed):
+    root, _, _, shuffled, _ = themed
+    folder = th.theme_wall_dir("nord")
+    folder.mkdir(parents=True)
+    (folder / "n.jpg").write_bytes(b"x")
+    wt.set_theme("nord", keep_wallpapers=True)
+    assert not shuffled.exists()
+    assert (root / ".local/state/hypr-wallpaper/pool.list").exists()  # случайные — из темы
+    wt.set_wallpapers(True, keep_wallpapers=True)
+    assert not shuffled.exists()
+
+
+def test_unreadable_custom_colours_are_refused():
+    with pytest.raises(th.ThemeError):
+        th.derive_palette("#ff0000", "#222222", "#262626")
+
+
+def test_monochrome_gets_no_automatic_pictures(monkeypatch, tmp_path):
+    grey = tmp_path / "grey.png"
+    grey.write_bytes(b"x")
+    monkeypatch.setattr(wt, "saturation", lambda image: 0.0)
+    assert th.suggest_assignments([grey]) == {}

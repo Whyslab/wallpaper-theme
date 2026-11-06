@@ -49,6 +49,7 @@ done
 say "Программа → $APP"
 run install -d -m 755 "$APP/bin" "$(dirname "$BIN")"
 run install -m 644 "$SRC/wallpaper_theme.py" "$APP/wallpaper_theme.py"
+run install -m 644 "$SRC/themes.py" "$APP/themes.py"
 run install -m 755 "$SRC/bin/wallpaper-theme" "$APP/bin/wallpaper-theme"
 run ln -sfn "$APP/bin/wallpaper-theme" "$BIN"
 
@@ -193,6 +194,19 @@ choose_theme() {
 PY
 fi
 
+say "Обои тем в wallpaper.sh, имя темы в пикере"
+if (( DRY )); then
+    echo "   would patch: $HYPR_SCRIPTS/wallpaper.sh (pool.list), $HYPR_SCRIPTS/wallpaper-picker.sh"
+else
+    [[ -f "$HYPR_SCRIPTS/wallpaper.sh" ]] && python3 "$SRC/patch_wallpaper_sh.py" "$HYPR_SCRIPTS/wallpaper.sh"
+    [[ -f "$HYPR_SCRIPTS/wallpaper-picker.sh" ]] && python3 "$SRC/patch_picker.py" "$HYPR_SCRIPTS/wallpaper-picker.sh"
+fi
+
+if (( ! DRY )) && [[ ! -e "$HOME/.config/wallpaper-theme/theme-wallpapers.json" ]]; then
+    say "Раскладываю обои библиотеки по темам по цвету (один раз, ~20 с)"
+    "$BIN" suggest-walls --write >/dev/null || echo "   !! не получилось — обои тем можно отметить в Настройках"
+fi
+
 if (( ! DRY )) && ! "$BIN" status 2>/dev/null | grep -q "^режим: off"; then
     # Обновление при включённом режиме: досчитать палитры новых обоев заранее,
     # иначе перед блокировкой на них не хватило бы отведённых 1,5 с.
@@ -200,6 +214,6 @@ if (( ! DRY )) && ! "$BIN" status 2>/dev/null | grep -q "^режим: off"; then
 fi
 
 echo
-say "Готово. Режим сейчас: $("$BIN" status 2>/dev/null | head -1 || echo '?')"
-echo "   Включить: SUPER+R → Обои → «Интерфейс под обои», или: wallpaper-theme mode vivid"
+say "Готово. Сейчас: $("$BIN" status 2>/dev/null | sed -n 2p || echo '?')"
+echo "   Сменить тему: Настройки (SUPER+I) → «Темы», или: wallpaper-theme theme nord"
 echo "   Резервные копии: $BACKUP"

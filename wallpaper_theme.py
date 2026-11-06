@@ -60,6 +60,7 @@ HYPRLOCK_CONF = HOME / ".config" / "hypr" / "hyprlock.conf"
 HYPRLOCK_COLORS = HOME / ".config" / "hypr" / "colors.conf"
 KITTY_CONF = HOME / ".config" / "kitty" / "kitty.conf"
 HYPRPANEL_CONF = HOME / ".config" / "hyprpanel" / "config.json"
+WALLPAPER_SH = HOME / ".config" / "hypr" / "scripts" / "wallpaper.sh"
 GTK_CSS = (HOME / ".config" / "gtk-3.0" / "gtk.css", HOME / ".config" / "gtk-4.0" / "gtk.css")
 ROFI_THEMES = (
     HOME / ".config" / "rofi" / "config.rasi",
@@ -252,10 +253,13 @@ def warm(mode=None):
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     with open(OUT_DIR / ".warm-lock", "w") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
-        mode = mode or read_mode()
-        if mode == "off":
-            return 0
-        return warm_cache(library_images(), mode, still_wanted=lambda: read_mode() == mode)
+        modes = [mode] if mode else th.wallpaper_modes_in_use(th.read_state())
+        done = 0
+        for m in modes:
+            done += warm_cache(
+                library_images(), m,
+                still_wanted=lambda m=m: m in th.wallpaper_modes_in_use(th.read_state()))
+        return done
 
 
 def _rgb(hex_color):
@@ -521,12 +525,18 @@ def remove_hook(text):
 
 # ─────────────────────────── действия с системой ───────────────────────────
 
-def read_mode():
+def read_mode_file():
+    """Старый файл режима: off, vivid или tinted (theme.json главнее, см. themes)."""
     try:
         mode = MODE_FILE.read_text(encoding="utf-8").strip()
     except OSError:
         return "off"
     return mode if mode in MODES else "off"
+
+
+def read_mode():
+    """off, vivid, tinted — тема системы из старых режимов; theme — любая другая."""
+    return th.mode_of(th.read_state())
 
 
 def _write(path, text):
@@ -566,6 +576,7 @@ def ensure_files():
         "hyprlock.conf": render_hyprlock(None, ""),
         "kitty.conf": render_kitty(None),
         "rofi.rasi": render_rofi(None),
+        "settings-hub.css": th.render_settings(None),
     }
     for name, text in empty.items():
         if not (OUT_DIR / name).exists():
@@ -653,78 +664,287 @@ def _locked(wait=120.0):
 
 
 def refresh(target="all", mode=None, wait=120.0):
-    """Пересчитать после смены обоев. target: desktop, lock или all. Режим читается
-    под блокировкой: если его успели выключить, пересчитывать нечего. Возвращает
-    список проблем; прошлые цвета при ошибке остаются как были."""
+    """Пересчитать после смены обоев или темы. target: desktop, lock или all.
+    Тема читается под блокировкой. Пишется только то, что изменилось, и только
+    изменившееся применяется сразу: смена обоев при готовой теме ничего не трогает.
+    Возвращает список проблем; при ошибке у программы остаются прошлые цвета."""
     with _locked(wait):
-        mode = mode or read_mode()
-        if mode == "off":
-            ensure_files()
-            return []
-        return _refresh_locked(target, mode)
+        state = th.read_state()
+        if mode is not None:  # старый вызов «как будто режим такой»
+            state = dict(state, system=th.MODE_THEME[mode])
+        return _refresh_locked(target, state)
 
 
-def _refresh_locked(target, mode):
+def _write_if_changed(path, text):
+    with contextlib.suppress(OSError):
+        if path.read_text(encoding="utf-8") == text:
+            return False
+    _write(path, text)
+    return True
+
+
+def _palette_for(theme_id, image, cache):
+    """Палитра темы; для тем «под обои» — по картинке. Одна тема — один расчёт."""
+    if theme_id not in cache:
+        if theme_id in th.WALLPAPER_MODE:
+            cache[theme_id] = palette_from_image(image, th.WALLPAPER_MODE[theme_id])
+        else:
+            cache[theme_id] = th.fixed_palette(theme_id)
+    return cache[theme_id]
+
+
+# Программы рабочего стола (всё, кроме блокировки) — по обоям рабочего стола.
+DESKTOP_TARGETS = ("borders", "kitty", "rofi", "gtk", "settings", "panel")
+
+
+def _refresh_locked(scope, state):
     problems = []
     ensure_files()
+    changed = {}
 
-    if target in ("desktop", "all"):
+    if scope in ("desktop", "all"):
         image = current_image("desktop")
-        palette = None
-        try:
-            if mode != "off":
-                palette = palette_from_image(image, mode)
-            # Оба формата: переезд на Lua — один mv, и подключённый файл должен
-            # уже лежать на месте, что бы ни читал Hyprland
-            _write(OUT_DIR / "hyprland.conf", render_hyprland(palette))
-            _write(OUT_DIR / "hyprland.lua", render_hyprland_lua(palette))
-            _write(OUT_DIR / "kitty.conf", render_kitty(palette))
-            _write(OUT_DIR / "rofi.rasi", render_rofi(palette))
-            for css in GTK_CSS:
-                _edit(css, lambda t, p=palette: replace_gtk_block(t, p))
-            problems += _update_panel(mode, image, palette)
-            _apply_live(palette)
-        except (ThemeError, OSError, ValueError) as exc:
-            problems.append(str(exc))
+        cache = {}
+        for target in DESKTOP_TARGETS:
+            theme_id = th.resolve(state, target)
+            try:
+                palette = _palette_for(theme_id, image, cache)
+                if _render_target(target, theme_id, palette, image, problems):
+                    changed[target] = palette
+            except (ThemeError, OSError, ValueError, KeyError) as exc:
+                problems.append(f"{th.TARGET_NAMES[target]}: {exc}")
+        _apply_live(changed)
 
-    if target in ("lock", "all"):
+    if scope in ("lock", "all"):
         image = current_image("lock")
-        if target == "lock" and image and Path(image).is_file() and not is_cached(image, mode):
+        theme_id = th.resolve(state, "lock")
+        wall_mode = th.WALLPAPER_MODE.get(theme_id)
+        if (scope == "lock" and wall_mode and image and Path(image).is_file()
+                and not is_cached(image, wall_mode)):
             # Новая картинка без готовой палитры: пересчёт перед блокировкой может
             # не уложиться в отведённые 1,5 с. Прогрев досчитает её к следующему разу.
             _warm_in_background()
         try:
-            palette = palette_from_image(image, mode) if mode != "off" else None
+            palette = _palette_for(theme_id, image, {})
             colors = HYPRLOCK_COLORS.read_text(encoding="utf-8") if HYPRLOCK_COLORS.is_file() else ""
-            _write(OUT_DIR / "hyprlock.conf", render_hyprlock(palette, colors))
-        except (ThemeError, OSError, ValueError) as exc:
-            problems.append(str(exc))
+            _write_if_changed(OUT_DIR / "hyprlock.conf", render_hyprlock(palette, colors))
+        except (ThemeError, OSError, ValueError, KeyError) as exc:
+            problems.append(f"{th.TARGET_NAMES['lock']}: {exc}")
     return problems
 
 
-def _update_panel(mode, image, palette):
+def _render_target(target, theme_id, palette, image, problems):
+    """Записать файлы одной программы. True — если что-то изменилось."""
+    if target == "borders":
+        # Оба формата: переезд на Lua — один mv, и подключённый файл должен
+        # уже лежать на месте, что бы ни читал Hyprland
+        a = _write_if_changed(OUT_DIR / "hyprland.conf", render_hyprland(palette))
+        b = _write_if_changed(OUT_DIR / "hyprland.lua", render_hyprland_lua(palette))
+        return a or b
+    if target == "kitty":
+        return _write_if_changed(OUT_DIR / "kitty.conf", render_kitty(palette))
+    if target == "rofi":
+        return _write_if_changed(OUT_DIR / "rofi.rasi", render_rofi(palette))
+    if target == "settings":
+        return _write_if_changed(OUT_DIR / "settings-hub.css", th.render_settings(palette))
+    if target == "gtk":
+        any_changed = False
+        for css in GTK_CSS:
+            # Блока нет и красить нечего — файл не трогаем (integrate его добавит).
+            any_changed |= _edit(css, lambda t, p=palette: (
+                replace_gtk_block(t, p) if (p is not None or GTK_START in t) else t))
+        return any_changed
+    if target == "panel":
+        return _update_panel(theme_id, image, palette, problems)
+    raise KeyError(target)
+
+
+def _update_panel(theme_id, image, palette, problems):
+    """Панель: Monochrome — её собственные значения; «под обои» — её режим matugen;
+    готовая или своя тема — цвета темы. Значения ключей до первого изменения
+    хранятся в hyprpanel-original.json и возвращаются при Monochrome."""
     if not HYPRPANEL_CONF.is_file():
-        return []
+        return False
     raw = HYPRPANEL_CONF.read_text(encoding="utf-8")
     config = json.loads(raw)
-    if mode != "off" and _UNSAFE_PATH.search(str(image)):
-        return [f"панель не перекрашена: в имени файла обоев есть кавычки или $ ({Path(image).name})"]
-    if mode != "off" and not _panel_original().exists():
-        _write(_panel_original(), json.dumps(panel_originals(config), ensure_ascii=False, indent=2))
-    originals = None
-    if mode == "off" and _panel_original().exists():
-        originals = json.loads(_panel_original().read_text(encoding="utf-8"))
-    # Серые обои: панели тоже монохромная схема, иначе она одна будет голубой.
-    scheme = None
-    if palette is not None and palette.get("_colorless"):
-        scheme = "monochrome"
-    updated = set_hyprpanel(config, mode, image, originals, scheme)
+    originals = {}
+    if _panel_original().exists():
+        try:
+            originals = json.loads(_panel_original().read_text(encoding="utf-8"))
+        except ValueError:
+            originals = None
+        if not isinstance(originals, dict):
+            # Испорченный файл: не падать на каждой смене обоев. Отложить его в сторону
+            # (вернуть панель вручную можно из него) и продолжить без исходных значений.
+            bad = _panel_original().with_suffix(".json.bad")
+            os.replace(_panel_original(), bad)
+            problems.append(f"файл исходных цветов панели испорчен, отложен в {bad}; цвета "
+                            "панели могут остаться от прошлой темы — верни их из "
+                            "этого файла или выбери тему в настройках HyprPanel")
+            originals = {}
+    base = dict(config)
+    for key, value in originals.items():
+        if value == _ABSENT:
+            base.pop(key, None)
+        else:
+            base[key] = value
+
+    if theme_id == th.MONOCHROME:
+        changes = None
+    elif theme_id in th.WALLPAPER_MODE:
+        if _UNSAFE_PATH.search(str(image)):
+            problems.append("панель не перекрашена: в имени файла обоев есть кавычки или $ "
+                            f"({Path(image).name})")
+            return False
+        # Серые обои: панели тоже монохромная схема, иначе она одна будет голубой.
+        scheme = "monochrome" if palette.get("_colorless") else SCHEME[th.WALLPAPER_MODE[theme_id]]
+        changes = {"theme.matugen": True, "theme.matugen_settings.scheme_type": scheme,
+                   "theme.matugen_settings.mode": "dark", "wallpaper.image": str(image)}
+    else:
+        changes = {"theme.matugen": False, **th.panel_colors(theme_id, palette)}
+
+    if changes is None:
+        updated = base
+    else:
+        new_originals = dict(originals)
+        for key in changes:
+            new_originals.setdefault(key, base.get(key, _ABSENT))
+        if new_originals != originals:  # сначала исходные значения, потом сама правка
+            _write(_panel_original(), json.dumps(new_originals, ensure_ascii=False, indent=2))
+        updated = {**base, **changes}
+
+    did = False
     if updated != config:
         tail = "\n" if raw.endswith("\n") else ""
         _write(HYPRPANEL_CONF, json.dumps(updated, indent=2, ensure_ascii=False) + tail)
-    if mode == "off" and _panel_original().exists():
+        did = True
+    if changes is None and _panel_original().exists():
         _panel_original().unlink()
+    return did
+
+
+def _apply_live(changed):
+    """Показать сразу то, что умеет: рамки окон и kitty. Панель перечитывает свой
+    файл сама, окно «Настройки» следит за своим, rofi и GTK — при следующем запуске."""
+    if "borders" in changed:
+        palette = changed["borders"]
+        if palette is None:
+            # Рамки вернёт только перечитывание конфига: keyword не умеет «снять».
+            _run("hyprctl", "reload")
+        elif _session_reads_lua():
+            _run("hyprctl", "eval", _hyprland_lua_call(palette))  # keyword под Lua нет
+        else:
+            _run("hyprctl", "keyword", "general:col.active_border",
+                 f"rgba({palette['primary'].lstrip('#')}ff)")
+            _run("hyprctl", "keyword", "general:col.inactive_border",
+                 f"rgba({palette['outline_variant'].lstrip('#')}ff)")
+    if "kitty" in changed:
+        for pid in _kitty_pids():
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGUSR1)  # kitty перечитывает конфиг
+
+
+# ─────────────────────────── смена темы ───────────────────────────
+
+def _shuffle_wallpapers():
+    """Случайные обои темы на все три фона (wallpaper.sh берёт их из pool.list).
+    Без своей блокировки: wallpaper.sh сам зовёт `refresh`, которому она нужна."""
+    if not (WALLPAPER_SH.is_file() and os.access(WALLPAPER_SH, os.X_OK)):
+        return ["нет скрипта обоев " + str(WALLPAPER_SH)]
+    try:
+        result = subprocess.run(
+            [str(WALLPAPER_SH), "shuffle", "desktop", "lock", "sddm"],
+            capture_output=True, text=True, check=False, timeout=90,
+            env={**os.environ, "WALLPAPER_QUIET": "1"}, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return ["обои не сменились: скрипт думал дольше 90 с"]
+    if result.returncode != 0:
+        return ["обои: " + (result.stderr.strip().splitlines() or ["ошибка"])[-1]]
     return []
+
+
+def _apply_state(change, change_wallpapers):
+    """Изменить состояние и перекрасить всё. change(state) правит состояние на месте —
+    под блокировкой, так что две команды подряд не теряют изменения друг друга.
+    change_wallpapers — поставить обои темы."""
+    with _locked():
+        state = th.read_state()
+        change(state)
+        th.write_state(state)
+        pool = th.write_pool(state)
+    problems = []
+    if change_wallpapers and state.get("wallpapers", True) and pool:
+        problems += _shuffle_wallpapers()
+    with _locked():
+        problems += _refresh_locked("all", th.read_state())
+    if th.wallpaper_modes_in_use(th.read_state()):
+        _warm_in_background()
+    return problems
+
+
+def _report(problems, text, quiet):
+    if problems:
+        notify(f"{text}, но: " + "; ".join(problems))
+    elif not quiet:
+        notify(text + ". Панель обновится через несколько секунд, "
+               "программы на GTK — после перезапуска.")
+
+
+def set_theme(theme_id, quiet=False, keep_wallpapers=False):
+    """Тема всей системы. Отдельные темы программ остаются, обои меняются, если
+    включено и у темы они есть. keep_wallpapers — не трогать картинки (откат в
+    Настройках: вернуть цвета, а не перемешать обои ещё раз)."""
+    if not th.exists(theme_id):
+        raise ThemeError(f"нет такой темы: {theme_id}")
+    problems = _apply_state(lambda s: s.update(system=theme_id),
+                            change_wallpapers=not keep_wallpapers)
+    _report(problems, f"Тема: {th.theme_name(theme_id)}", quiet)
+    return problems
+
+
+def set_target(target, theme_id, quiet=False):
+    """Отдельная тема одной программы; theme_id None или "system" — как у системы."""
+    if target not in th.TARGETS:
+        raise ThemeError(f"неизвестная программа: {target}")
+    if theme_id not in (None, "system") and not th.exists(theme_id):
+        raise ThemeError(f"нет такой темы: {theme_id}")
+
+    def change(state):
+        if theme_id in (None, "system"):
+            state["targets"].pop(target, None)
+        else:
+            state["targets"][target] = theme_id
+    problems = _apply_state(change, change_wallpapers=False)
+    name = th.theme_name(th.resolve(th.read_state(), target))
+    _report(problems, f"{th.TARGET_NAMES[target]}: {name}", quiet)
+    return problems
+
+
+def set_wallpapers(enabled, keep_wallpapers=False):
+    """Менять ли обои вместе с темой. Включение сразу ставит обои темы (кроме
+    keep_wallpapers — для отката)."""
+    return _apply_state(lambda s: s.update(wallpapers=bool(enabled)),
+                        change_wallpapers=bool(enabled) and not keep_wallpapers)
+
+
+def random_theme(quiet=False, rng=None):
+    """Случайная тема, не та, что стоит сейчас."""
+    import random as _random
+    rng = rng or _random
+    current = th.read_state()["system"]
+    choices = [t for t in th.all_themes() if t != current]
+    return set_theme(rng.choice(choices), quiet=quiet) if choices else []
+
+
+def set_mode(mode, quiet=False):
+    """Старые режимы: off — Monochrome, vivid/tinted — темы «под обои»."""
+    if mode not in MODES:
+        raise ThemeError(f"неизвестный режим: {mode}")
+    problems = _apply_state(lambda s: s.update(system=th.MODE_THEME[mode]),
+                            change_wallpapers=False)
+    label = {"off": "выключен", "vivid": "яркий", "tinted": "приглушённый"}[mode]
+    _report(problems, f"Режим {label}", quiet)
+    return problems
 
 
 def _session_reads_lua():
@@ -738,23 +958,6 @@ def _session_reads_lua():
     return bool(m) and (int(m[1]), int(m[2])) >= (0, 57)
 
 
-def _apply_live(palette):
-    """То, что можно показать сразу. rofi, GTK и блокировка подхватят при открытии."""
-    if palette is None:
-        # Рамки вернёт только перечитывание конфига: keyword не умеет «снять».
-        _run("hyprctl", "reload")
-    elif _session_reads_lua():
-        _run("hyprctl", "eval", _hyprland_lua_call(palette))  # keyword под Lua нет
-    else:
-        _run("hyprctl", "keyword", "general:col.active_border",
-             f"rgba({palette['primary'].lstrip('#')}ff)")
-        _run("hyprctl", "keyword", "general:col.inactive_border",
-             f"rgba({palette['outline_variant'].lstrip('#')}ff)")
-    for pid in _kitty_pids():
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGUSR1)  # kitty перечитывает конфиг
-
-
 def _warm_in_background():
     """Посчитать палитры всей библиотеки заранее, с низким приоритетом: тогда
     случайные обои блокировки берут готовую палитру, и экран блокируется сразу."""
@@ -766,18 +969,5 @@ def _warm_in_background():
         )
 
 
-def set_mode(mode):
-    if mode not in MODES:
-        raise ThemeError(f"неизвестный режим: {mode}")
-    with _locked():
-        _write(MODE_FILE, mode + "\n")
-        problems = _refresh_locked("all", mode)
-    if mode != "off":
-        _warm_in_background()
-    label = {"off": "выключен", "vivid": "яркий", "tinted": "приглушённый"}[mode]
-    if problems:
-        notify(f"Режим {label}, но: " + "; ".join(problems))
-    else:
-        notify(f"Режим {label}. Панель обновится через несколько секунд, "
-               "программы на GTK — при следующем запуске.")
-    return problems
+# В конце: themes сам импортирует этот модуль и при загрузке берёт из него ThemeError.
+import themes as th  # noqa: E402

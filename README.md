@@ -13,6 +13,39 @@
 `wallpaper-theme mode vivid|tinted|off`. При смене обоев (руками, SUPER+W,
 случайные при входе) цвета пересчитываются сами.
 
+## Темы оформления
+
+Кроме режимов есть готовые темы — одной командой перекрашивается всё:
+
+| Тема | Панель |
+|---|---|
+| Monochrome Vivid | своя (как без программы) |
+| Catppuccin Mocha, Nord, Gruvbox, Dracula, Rosé Pine, Everforest, One Dark | встроенная тема HyprPanel `*_vivid` |
+| Tokyo Night, свои темы | цвета панели строятся из палитры |
+| Под обои — яркая / приглушённая | режим matugen панели (бывшие vivid / tinted) |
+
+```bash
+wallpaper-theme themes                 # список
+wallpaper-theme theme nord             # тема всей системы
+wallpaper-theme target rofi dracula    # отдельная тема программы (system — как у системы)
+wallpaper-theme random                 # случайная
+wallpaper-theme wallpapers off         # не менять обои вместе с темой
+wallpaper-theme custom-save "Моя" "#ff8800" "#101418" "#e8e8e8"
+wallpaper-theme reset                  # Monochrome всему
+```
+
+Программы для `target`: `panel`, `rofi`, `settings` (окно settings-hub), `kitty`,
+`borders`, `gtk`, `lock`. Что где стоит — `~/.config/wallpaper-theme/theme.json`;
+старый файл `mode` пишется рядом (off/vivid/tinted/theme) для старых клиентов.
+
+**Обои тем.** Скачанные обои лежат в `~/.config/hypr/wallpapers/themes/<тема>/`
+(источники — `SOURCES.md` там же), свои картинки библиотеки отмечаются в
+`~/.config/wallpaper-theme/theme-wallpapers.json` (`walls-set`, или страница «Темы»
+в Настройках). При смене темы обои ставятся на все три фона, а
+`~/.local/state/hypr-wallpaper/pool.list` говорит wallpaper.sh, из чего брать
+случайные и «следующие». Нет обоев у темы или `wallpapers off` — файла нет, берётся
+вся библиотека. Пикер (SUPER+SHIFT+W) всегда показывает всю библиотеку.
+
 ## Как устроено
 
 Свои файлы темы не переписываются. `integrate` один раз добавляет в конец каждого
