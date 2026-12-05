@@ -8,6 +8,7 @@
   * у панели при выключении остаются её собственные цвета.
 """
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -183,6 +184,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(wt, "HYPRLOCK_COLORS", at(".config", "hypr", "colors.conf"))
     monkeypatch.setattr(wt, "KITTY_CONF", at(".config", "kitty", "kitty.conf"))
     monkeypatch.setattr(wt, "HYPRPANEL_CONF", at(".config", "hyprpanel", "config.json"))
+    monkeypatch.setattr(wt, "RAMA_THEME", at(".config", "rama", "theme.json"))
     monkeypatch.setattr(wt, "GTK_CSS", (at(".config", "gtk-3.0", "gtk.css"),
                                         at(".config", "gtk-4.0", "gtk.css")))
     monkeypatch.setattr(wt, "ROFI_THEMES", (at(".config", "rofi", "config.rasi"),
@@ -844,3 +846,16 @@ def test_monochrome_gets_no_automatic_pictures(monkeypatch, tmp_path):
     grey.write_bytes(b"x")
     monkeypatch.setattr(wt, "saturation", lambda image: 0.0)
     assert th.suggest_assignments([grey]) == {}
+
+
+def test_rama_follows_the_theme_and_monochrome_removes_its_file(themed):
+    root = themed[0]
+    rama = root / ".config" / "rama" / "theme.json"
+    wt.set_theme("nord")
+    colors = json.loads(rama.read_text())
+    nord = th.PRESETS["nord"]["palette"]
+    assert colors["fg"] == nord["on_surface"] and colors["s2"] == nord["surface_container"]
+    assert set(colors) == {"bg", "s1", "s2", "s3", "fg", "dim", "faint"}
+    assert all(re.fullmatch(r"#[0-9a-f]{6}", v) for v in colors.values())
+    wt.set_theme(th.MONOCHROME)
+    assert not rama.exists()  # «Рама» back to her own black and white

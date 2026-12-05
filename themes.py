@@ -32,11 +32,11 @@ WALLPAPER_MODE = {WALLPAPER_VIVID: "vivid", WALLPAPER_TINTED: "tinted"}
 MODE_THEME = {"off": MONOCHROME, "vivid": WALLPAPER_VIVID, "tinted": WALLPAPER_TINTED}
 
 # Что можно перекрасить отдельно. Порядок — как в окне настроек.
-TARGETS = ("panel", "rofi", "settings", "kitty", "borders", "gtk", "lock")
+TARGETS = ("panel", "rofi", "settings", "kitty", "borders", "gtk", "lock", "rama")
 TARGET_NAMES = {
     "panel": "Панель", "rofi": "Меню rofi", "settings": "Настройки",
     "kitty": "Терминал kitty", "borders": "Рамки окон", "gtk": "Программы GTK",
-    "lock": "Экран блокировки",
+    "lock": "Экран блокировки", "rama": "Рама",
 }
 
 

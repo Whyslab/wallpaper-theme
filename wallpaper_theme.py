@@ -60,6 +60,7 @@ HYPRLOCK_CONF = HOME / ".config" / "hypr" / "hyprlock.conf"
 HYPRLOCK_COLORS = HOME / ".config" / "hypr" / "colors.conf"
 KITTY_CONF = HOME / ".config" / "kitty" / "kitty.conf"
 HYPRPANEL_CONF = HOME / ".config" / "hyprpanel" / "config.json"
+RAMA_THEME = HOME / ".config" / "rama" / "theme.json"  # цвета оболочки «Рама» (Quickshell)
 WALLPAPER_SH = HOME / ".config" / "hypr" / "scripts" / "wallpaper.sh"
 GTK_CSS = (HOME / ".config" / "gtk-3.0" / "gtk.css", HOME / ".config" / "gtk-4.0" / "gtk.css")
 ROFI_THEMES = (
@@ -694,7 +695,7 @@ def _palette_for(theme_id, image, cache):
 
 
 # Программы рабочего стола (всё, кроме блокировки) — по обоям рабочего стола.
-DESKTOP_TARGETS = ("borders", "kitty", "rofi", "gtk", "settings", "panel")
+DESKTOP_TARGETS = ("borders", "kitty", "rofi", "gtk", "settings", "panel", "rama")
 
 
 def _refresh_locked(scope, state):
@@ -756,7 +757,36 @@ def _render_target(target, theme_id, palette, image, problems):
         return any_changed
     if target == "panel":
         return _update_panel(theme_id, image, palette, problems)
+    if target == "rama":
+        return _update_rama(palette)
     raise KeyError(target)
+
+
+def render_rama(palette):
+    """Цвета «Рамы» из палитры темы: рама и панели — самый тёмный фон, внутри
+    три ступени поверхностей, текст и две приглушённые ступени. Красный и
+    янтарный сигналы остаются её собственными."""
+    lowest, surface = palette["surface_container_lowest"], palette["surface"]
+    bg = lowest if th._luminance(lowest) <= th._luminance(surface) else surface
+    container, high = palette["surface_container"], palette["surface_container_high"]
+    colors = {
+        "bg": bg, "s1": th.mix(bg, container, 0.55), "s2": container, "s3": high,
+        "fg": palette["on_surface"], "dim": palette["on_surface_variant"],
+        "faint": palette["outline"],
+    }
+    return json.dumps({k: th.normalize(v) for k, v in colors.items()}, indent=1) + "\n"
+
+
+def _update_rama(palette):
+    """Monochrome — файла нет, у «Рамы» свои чёрно-белые; иначе цвета темы.
+    «Рама» следит за файлом сама: перезапуск не нужен."""
+    if palette is None:
+        if RAMA_THEME.exists():
+            RAMA_THEME.unlink()
+            return True
+        return False
+    RAMA_THEME.parent.mkdir(parents=True, exist_ok=True)
+    return _write_if_changed(RAMA_THEME, render_rama(palette))
 
 
 def _update_panel(theme_id, image, palette, problems):
