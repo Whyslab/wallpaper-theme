@@ -774,6 +774,12 @@ def render_rama(palette):
         "fg": palette["on_surface"], "dim": palette["on_surface_variant"],
         "faint": palette["outline"],
     }
+    # Подписи «Рама» рисует цветом faint: не тусклее 4,5 : 1 к фону —
+    # подмешиваем dim, пока не станет читаемо (у Nord, Dracula outline ~3,4).
+    for step in range(1, 11):
+        if th.contrast(colors["faint"], bg) >= 4.5:
+            break
+        colors["faint"] = th.mix(palette["outline"], colors["dim"], step / 10)
     return json.dumps({k: th.normalize(v) for k, v in colors.items()}, indent=1) + "\n"
 
 

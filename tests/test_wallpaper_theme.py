@@ -859,3 +859,9 @@ def test_rama_follows_the_theme_and_monochrome_removes_its_file(themed):
     assert all(re.fullmatch(r"#[0-9a-f]{6}", v) for v in colors.values())
     wt.set_theme(th.MONOCHROME)
     assert not rama.exists()  # «Рама» back to her own black and white
+
+
+def test_rama_captions_stay_readable_in_every_preset():
+    for theme_id, info in th.PRESETS.items():
+        colors = json.loads(wt.render_rama(info["palette"]))
+        assert th.contrast(colors["faint"], colors["bg"]) >= 4.5, theme_id
